@@ -82,7 +82,11 @@ function owed(s, M) {
 }
 
 /* ===== Salary logic ===== */
-// Monthly manual entries live in C.pr[month][teacher] = {att, lv, inc}
+// Monthly manual entries live in C.pr[month][teacher] = {att, lv, inc}; lv = leave days taken that month
+const LEAVE_PER_YEAR = 12; // resets every January
+// Total leave entered for that year (skip = a month to leave out, used while editing it)
+const yearLeave = (name, M, skip) => r2(Object.keys(C.pr || {}).filter(k => k.slice(0, 4) === M.slice(0, 4) && k !== skip).reduce((a, k) => a + (+(C.pr[k][name] || {}).lv || 0), 0));
+const leaveText = (used, y) => `${used} of ${LEAVE_PER_YEAR} leave days used in ${y}, ` + (used > LEAVE_PER_YEAR ? `<b class="no">${r2(used - LEAVE_PER_YEAR)} over the limit</b>` : `${r2(LEAVE_PER_YEAR - used)} left`);
 function salary(name, M, count) {
   const t = C.tch.find(x => x.n === name) || {}, rec = ((C.pr || {})[M] || {})[name], r = rec || {};
   const b = +t.b || 0, p = +t.p || 0, dr = +t.dr || 0, att = +r.att || 0, lv = +r.lv || 0, inc = +r.inc || 0;
@@ -211,7 +215,7 @@ function vSum() {
     const k = C.tch.findIndex(t => t.n === n), all = A.filter(x => (x.s.tch || '') === n), L = all.filter(x => x.i.act), sal = salary(n, curM, L.length); tot += sal.total;
     const jn = all.filter(x => x.s.join && x.s.join.slice(0, 7) === curM).length, qt = all.filter(x => x.s.st === 'QUIT' && x.s.quit && x.s.quit.slice(0, 7) === curM).length, up = L.filter(x => x.i.t === 'unpaid' || x.i.t === 'part').length;
     const note = [all.filter(x => x.i.leave).length + ' on leave', up + ' unpaid'].concat(jn ? [jn + ' joined'] : [], qt ? [qt + ' quit'] : []).join(', ');
-    const edit = k < 0 ? '' : `<small>${sal.entered ? `${sal.att} days, ${sal.lv} leave` : '<span class="no">Attendance not entered</span>'}</small><button class="x" onclick="openTch(${k})">Edit salary</button>`;
+    const edit = k < 0 ? '' : `<small>${sal.entered ? `${sal.att} days, ${sal.lv} leave this month` : '<span class="no">Attendance not entered</span>'}</small><small>${leaveText(yearLeave(n, curM), curM.slice(0, 4))}</small><button class="x" onclick="openTch(${k})">Edit salary</button>`;
     return `<tr><td><b>${esc(n || 'No teacher')}</b><small>${note}</small>${edit}</td><td>${L.length}</td><td>${money(sm(all, x => x.i.paid))}<small>of ${money(sm(all, x => x.i.due))}</small></td><td>${money(sal.total)}</td></tr>`;
   }).join('');
   const O = A.filter(x => x.o > 0).sort((a, b) => (a.s.tch || '').localeCompare(b.s.tch || '') || a.s.name.localeCompare(b.s.name));
@@ -232,7 +236,8 @@ const tin = (k, label) => `<label>${label}</label><input aria-label="${label}" t
 function showTch() {
   sheet(`<div class="hd"><span>${esc(ts.n)}</span><button class="x" onclick="closeSh()">Close</button></div>
   <small>Salary for ${mlong(ts.m)}. This month has ${monSat(ts.m)} days from Monday to Saturday (holidays not removed).</small>
-  <div class="g2"><div>${tin('att', 'Days attended')}</div><div>${tin('lv', 'Leave days')}</div></div>
+  <div class="g2"><div>${tin('att', 'Days attended')}</div><div>${tin('lv', 'Leave days taken this month')}</div></div>
+  <p><small id="t_leave"></small></p>
   ${tin('inc', 'Incentive')}
   <div id="t_calc"></div>
   <div class="act"><button class="big" onclick="tchSave()">Save salary</button></div>`);
@@ -240,6 +245,7 @@ function showTch() {
 }
 function updTch() {
   const t = C.tch.find(x => x.n === ts.n) || {}, b = +t.b || 0, p = +t.p || 0, dr = +t.dr || 0, att = +ts.att || 0, inc = +ts.inc || 0;
+  $('#t_leave').innerHTML = leaveText(r2(yearLeave(ts.n, ts.m, ts.m) + (+ts.lv || 0)), ts.m.slice(0, 4));
   const line = (l, v) => `<div class="hr"><span>${l}</span><span>${money(r2(v))}</span></div>`;
   $('#t_calc').innerHTML = line('Base salary', b) + line(`Per student (${money(p)} x ${ts.count})`, p * ts.count) + line(`Daily (${money(dr)} x ${att} days)`, dr * att) + line('Incentive', inc) +
     `<div class="tot"><span>Total salary</span><span>${money(r2(b + p * ts.count + dr * att + inc))}</span></div>`;
@@ -344,7 +350,8 @@ function buildWb() {
       [xc('Base salary', xb), xc(y.b)],
       [xc('Active students', xb), xc(y.count, null, '0')], [xc('Students on leave (not paid)', xb), xc(L.filter(x => x.i.leave).length, null, '0')], [xc('Pay per student', xb), xc(y.p)], [xc('Student pay', xb), xc(y.stu)],
       [xc('Days attended', xb), days(y.att)], [xc('Daily salary', xb), xc(y.dr)], [xc('Attendance pay', xb), xc(y.day)],
-      [xc('Incentive', xb), xc(y.inc)], [xc('Leave days', xb), days(y.lv)],
+      [xc('Incentive', xb), xc(y.inc)], [xc('Leave days this month', xb), days(y.lv)],
+      ...(n ? [[xc('Leave taken in ' + M.slice(0, 4), xb), xc(yearLeave(n, M), null, 'General')], [xc(`Leave left (of ${LEAVE_PER_YEAR})`, xb), xc(r2(LEAVE_PER_YEAR - yearLeave(n, M)), null, 'General')]] : []),
       [xc('TOTAL SALARY', xb), xc(y.total, xb)], [],
       [xc('ARCHIVE - earlier months (paid / due)', xt)]];
     if (!months.length) rows.push([xc('No earlier months yet (tracking starts ' + ml(C.start) + ')')]);
