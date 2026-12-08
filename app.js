@@ -2,6 +2,7 @@
 const $ = s => document.querySelector(s), pad = n => String(n).padStart(2, '0');
 const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const D = new Date(), today = D.getFullYear() + '-' + pad(D.getMonth() + 1) + '-' + pad(D.getDate());
+const thisM = today.slice(0, 7);
 const mi = k => { const p = k.split('-'); return +p[0] * 12 + +p[1] - 1 }, fm = i => Math.floor(i / 12) + '-' + pad(i % 12 + 1);
 const mlong = k => { const p = k.split('-'); return new Date(+p[0], p[1] - 1, 1).toLocaleDateString(undefined, {month: 'long', year: 'numeric'}) };
 const ml = k => { const p = k.split('-'); return new Date(+p[0], p[1] - 1, 1).toLocaleDateString(undefined, {month: 'short', year: 'numeric'}) };
@@ -9,9 +10,13 @@ const r2 = x => Math.round(x * 100) / 100, money = x => (+x).toLocaleString(unde
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
 const clean = o => JSON.parse(JSON.stringify(o));
 const why = e => (e && (e.message || e.code)) || 'no permission';
+// Number of Monday-Saturday days in a month (holidays are NOT removed)
+const monSat = k => { const p = k.split('-'); let n = 0; for (let d = new Date(+p[0], p[1] - 1, 1); d.getMonth() === p[1] - 1; d.setDate(d.getDate() + 1)) if (d.getDay() !== 0) n++; return n };
 
-const DEF = {nf: 120, of: 100, lf: 15, ld: 10, d3: 20, d6: 50, d12: 120, start: today.slice(0, 7), tch: [{n: 'Teacher A', b: 0, p: 40}, {n: 'Teacher B', b: 0, p: 40}]};
-let S = [], C = {...DEF}, db = null, ready = false, tab = 'pay', flt = 'act', curM = today.slice(0, 7), ps, es, armed = null, unsubs = [];
+const DEF = {fee: 100, lf: 15, ld: 10, d3: 20, d6: 50, d12: 120, start: thisM,
+  levels: ['Level 1', 'Level 2', 'Level 3', 'Level 4', 'Level 5'],
+  tch: [{n: 'Teacher A', b: 0, p: 40, dr: 0}, {n: 'Teacher B', b: 0, p: 40, dr: 0}]};
+let S = [], C = {...DEF}, db = null, ready = false, tab = 'pay', flt = 'act', curM = thisM, ps, es, ts, armed = null, unsubs = [];
 
 /* ===== Database (db is set in firebase.js after login) ===== */
 function startApp() {
@@ -19,7 +24,13 @@ function startApp() {
   const bad = e => { ready = true; render(); toast('Cannot read data: ' + why(e), 7000) };
   unsubs = [
     db.collection('students').onSnapshot(sn => { S = sn.docs.map(d => ({...d.data(), id: d.id})); ready = true; render() }, bad),
-    db.doc('meta/cfg').onSnapshot(sn => { if (sn.exists) C = {...DEF, ...sn.data()}; render() }, bad)
+    db.doc('meta/cfg').onSnapshot(sn => {
+      if (sn.exists) {
+        const d = sn.data(); C = {...DEF, ...d};
+        if (d.fee == null && d.of != null) C.fee = d.of; // old settings: start from the OLD fee
+      }
+      render();
+    }, bad)
   ];
 }
 function stopApp() { unsubs.forEach(u => u()); unsubs = []; S = []; C = {...DEF}; ready = false }
@@ -39,24 +50,30 @@ function rm(s) {
   S = S.filter(x => x.id !== s.id); render();
   Promise.resolve().then(() => db.collection('students').doc(s.id).delete()).catch(e => toast('Not deleted: ' + why(e), 7000));
 }
-function saveC() { render(); dbSet(() => db.doc('meta/cfg'), C) }
+function saveC() { render(); return dbSet(() => db.doc('meta/cfg'), C) }
 
 /* ===== Fee logic ===== */
-const fee = s => s.st === 'NEW' ? C.nf : C.of, disc = n => n === 1 ? 0 : (+C['d' + n] || 0);
-function active(s, M) {
+const fee = () => +C.fee || 0, disc = n => n === 1 ? 0 : (+C['d' + n] || 0);
+// s.leaves = [{from: 'YYYY-MM', to: 'YYYY-MM' or '' while still on leave}]
+const onLeave = (s, M) => (s.leaves || []).some(l => mi(l.from) <= mi(M) && (!l.to || mi(M) <= mi(l.to)));
+const stat = (s, M) => s.st === 'QUIT' ? 'QUIT' : onLeave(s, M) ? 'LEAVE' : 'ACTIVE';
+const STL = {ACTIVE: 'Active', LEAVE: 'On leave', QUIT: 'Quit'};
+function enrolled(s, M) {
   const j = s.join ? s.join.slice(0, 7) : '0000-01';
   return mi(j) <= mi(M) && (s.st !== 'QUIT' || (!!s.quit && mi(s.quit.slice(0, 7)) >= mi(M)));
 }
+// Active = enrolled and not on leave: only these are charged and counted for teacher pay
+const active = (s, M) => enrolled(s, M) && !onLeave(s, M);
 function mInfo(s, M) {
   let due = 0, paid = 0, cov = false, lump = false; const x = mi(M);
   for (const p of s.pays || []) {
     const a = mi(p.m);
     if (a <= x && x < a + p.n) { cov = true; due += p.due / p.n; paid += p.amt / p.n; if (p.n > 1) lump = true }
   }
-  const act = active(s, M); if (!cov && act) due = fee(s);
+  const act = active(s, M), leave = enrolled(s, M) && onLeave(s, M); if (!cov && act) due = fee();
   const bal = r2(due - paid); let t;
-  if (!act && !cov) t = 'na'; else if (bal <= 0) t = 'paid'; else t = paid > 0 ? 'part' : 'unpaid';
-  return {due, paid, bal, t, act, cov, lump};
+  if (!cov && leave) t = 'leave'; else if (!act && !cov) t = 'na'; else if (bal <= 0) t = 'paid'; else t = paid > 0 ? 'part' : 'unpaid';
+  return {due, paid, bal, t, act, leave, cov, lump};
 }
 function owed(s, M) {
   let a = Math.max(s.join ? mi(s.join.slice(0, 7)) : 0, mi(C.start)), b = mi(M);
@@ -64,9 +81,18 @@ function owed(s, M) {
   let o = 0; for (let i = a; i <= b; i++) o += mInfo(s, fm(i)).bal; return r2(o);
 }
 
+/* ===== Salary logic ===== */
+// Monthly manual entries live in C.pr[month][teacher] = {att, lv, inc}
+function salary(name, M, count) {
+  const t = C.tch.find(x => x.n === name) || {}, rec = ((C.pr || {})[M] || {})[name], r = rec || {};
+  const b = +t.b || 0, p = +t.p || 0, dr = +t.dr || 0, att = +r.att || 0, lv = +r.lv || 0, inc = +r.inc || 0;
+  return {b, p, dr, att, lv, inc, count, stu: r2(p * count), day: r2(dr * att), total: r2(b + p * count + dr * att + inc), entered: !!rec};
+}
+
 /* ===== UI helpers ===== */
-const CH = {paid: ['Paid', 'ok'], part: ['Partial', 'pa'], unpaid: ['Unpaid', 'no'], na: ['-', 'na']};
+const CH = {paid: ['Paid', 'ok'], part: ['Partial', 'pa'], unpaid: ['Unpaid', 'no'], leave: ['On leave', 'na'], na: ['-', 'na']};
 const chip = (t, l) => `<b class="${CH[t][1]}">${CH[t][0]}${l ? ' (lump)' : ''}</b>`;
+const sub = s => esc(s.tch || 'No teacher') + ' - ' + esc(s.level || 'No level');
 function monOpts(sel) {
   const lo = Math.min(mi(C.start), mi(today) - 6, mi(sel)), hi = Math.max(mi(today) + 12, mi(sel)); let h = '';
   for (let i = lo; i <= hi; i++) h += `<option value="${fm(i)}"${fm(i) === sel ? ' selected' : ''}>${ml(fm(i))}</option>`;
@@ -85,11 +111,11 @@ function render() {
   $('#mon').innerHTML = monOpts(curM);
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('on', b.dataset.t === tab));
   $('#q').style.display = tab === 'sum' ? 'none' : '';
-  const ch = tab === 'pay' ? [['act', 'Active'], ['unpaid', 'Unpaid'], ['all', 'All']] : tab === 'stu' ? [['act', 'Active'], ['all', 'All incl. quit']] : [];
+  const ch = tab === 'pay' ? [['act', 'Active'], ['unpaid', 'Unpaid'], ['all', 'All']] : tab === 'stu' ? [['act', 'Current'], ['all', 'All incl. quit']] : [];
   $('#chips').innerHTML = ch.map(c => `<button class="${flt === c[0] ? 'on' : ''}" onclick="setF('${c[0]}')">${c[1]}</button>`).join('');
   $('#main').innerHTML = tab === 'pay' ? vPay() : tab === 'sum' ? vSum() : vStu();
 }
-const sample = () => { const t = C.tch.map(x => x.n); [['Alice Tan', 'OLD'], ['Ben Lim', 'NEW'], ['Chloe Wong', 'OLD']].forEach((a, i) => save({id: uid(), name: a[0], par: '', tch: t[i % t.length] || '', st: a[1], join: today, quit: '', pays: []})) };
+const sample = () => { const t = C.tch.map(x => x.n); ['Alice Tan', 'Ben Lim', 'Chloe Wong'].forEach((n, i) => save({id: uid(), name: n, tch: t[i % t.length] || '', level: C.levels[0] || '', st: 'ACTIVE', join: today, quit: '', leaves: [], pays: []})) };
 const emptyMsg = `<div class="empty"><p><b>No students yet.</b></p><button class="btn" onclick="openStu()">+ Add first student</button> <button class="btn" onclick="sample()">Load 3 sample students</button></div>`;
 const qv = () => $('#q').value.trim().toLowerCase();
 
@@ -101,7 +127,7 @@ function vPay() {
   if (flt === 'unpaid') L = L.filter(x => x.i.t === 'unpaid' || x.i.t === 'part' || x.o > 0);
   L.sort((a, b) => a.s.name.localeCompare(b.s.name));
   if (!L.length) return '<div class="empty">No students found</div>';
-  return L.map(x => `<button class="row" onclick="openPay('${x.s.id}')"><span><b>${esc(x.s.name)}</b><small>${esc(x.s.tch || 'No teacher')} - ${x.s.st}</small></span><span class="r">${chip(x.i.t, x.i.lump && x.i.t === 'paid')}${x.o > 0 ? `<br><small class="no">owes ${money(x.o)}</small>` : ''}</span></button>`).join('');
+  return L.map(x => `<button class="row" onclick="openPay('${x.s.id}')"><span><b>${esc(x.s.name)}</b><small>${sub(x.s)}</small></span><span class="r">${chip(x.i.t, x.i.lump && x.i.t === 'paid')}${x.o > 0 ? `<br><small class="no">owes ${money(x.o)}</small>` : ''}</span></button>`).join('');
 }
 function payAuto() {
   const t = ps.t;
@@ -115,7 +141,7 @@ const openRecs = s => (s.pays || []).filter(p => r2(p.due - p.amt) > 0).sort((a,
 const rng = p => ml(p.m) + (p.n > 1 ? ' to ' + ml(fm(mi(p.m) + p.n - 1)) : '');
 function openPay(id) {
   const s = S.find(x => x.id === id), R = openRecs(s), x = mi(curM), c = R.find(p => mi(p.m) <= x && x < mi(p.m) + p.n) || R[0];
-  ps = {s, m: curM, n: 1, d: today, t: {}, fee: fee(s), mode: R.length ? 'bal' : 'new', rec: c && c.id, ba: null}; payAuto(); showPay();
+  ps = {s, m: curM, n: 1, d: today, t: {}, fee: fee(), mode: R.length ? 'bal' : 'new', rec: c && c.id, ba: null}; payAuto(); showPay();
 }
 function pm(k, v) { ps[k] = k === 'n' ? +v : v; payAuto(); showPay() }
 function pset(k, v) { ps[k] = +v || 0; ps.t[k] = true; payAuto(); updPay() }
@@ -156,7 +182,7 @@ function showPay() {
   const s = ps.s, i = mInfo(s, curM), o = owed(s, curM), R = openRecs(s); if (!R.length) ps.mode = 'new';
   const hist = (s.pays || []).slice().sort((a, b) => mi(b.m) - mi(a.m)).map(p => `<div class="hr"><span>${rng(p)}<br><small>paid ${money(p.amt)} of ${money(p.due)}${ins(p).length > 1 ? ' (' + ins(p).length + ' payments)' : ''}${p.fine ? ' - fine ' + money(p.fine) : ''}${p.disc ? ' - lump discount ' + money(p.disc) : ''}</small></span><button class="x" onclick="arm('p${p.id}',()=>payDel('${p.id}'))">Remove</button></div>`).join('') || '<small>No payments yet</small>';
   sheet(`<div class="hd"><span>${esc(s.name)}</span><button class="x" onclick="closeSh()">Close</button></div>
-  <small>${esc(s.tch || 'No teacher')} - ${s.st} - ${ml(curM)}: ${chip(i.t)}${o > 0 ? ` - owes <b class="no">${money(o)}</b> in total` : ''}</small>
+  <small>${sub(s)} - ${ml(curM)}: ${chip(i.t)}${o > 0 ? ` - owes <b class="no">${money(o)}</b> in total` : ''}</small>
   ${R.length ? `<div class="seg"><button class="${ps.mode === 'bal' ? 'on' : ''}" onclick="pm('mode','bal')">Pay balance</button><button class="${ps.mode === 'new' ? 'on' : ''}" onclick="pm('mode','new')">New payment</button></div>` : ''}
   ${ps.mode === 'bal' ? balForm() : newForm()}
   <h4>Payment history</h4>${hist}`);
@@ -176,99 +202,158 @@ function balSave() {
 function payDel(id) { const s = ps.s; s.pays = s.pays.filter(p => p.id !== id); save(s).then(() => showPay()) }
 
 /* ===== Summary tab ===== */
+const teacherNames = A => { const n = C.tch.map(t => t.n); if (A.some(x => (x.i.act || x.i.cov || x.i.leave || x.o > 0) && !n.includes(x.s.tch || ''))) n.push(''); return n };
 function vSum() {
   if (!S.length) return emptyMsg;
   const A = S.map(s => ({s, i: mInfo(s, curM), o: owed(s, curM)})), sm = (L, f) => r2(L.reduce((a, x) => a + f(x), 0));
-  const names = C.tch.map(t => t.n); if (A.some(x => x.i.act && !names.includes(x.s.tch || ''))) names.push('');
   let tot = 0;
-  const T = names.map(n => {
-    const tc = C.tch.find(t => t.n === n) || {b: 0, p: 0}, all = A.filter(x => (x.s.tch || '') === n), L = all.filter(x => x.i.act), sal = (+tc.b || 0) + (+tc.p || 0) * L.length; tot += sal;
+  const T = teacherNames(A).map(n => {
+    const k = C.tch.findIndex(t => t.n === n), all = A.filter(x => (x.s.tch || '') === n), L = all.filter(x => x.i.act), sal = salary(n, curM, L.length); tot += sal.total;
     const jn = all.filter(x => x.s.join && x.s.join.slice(0, 7) === curM).length, qt = all.filter(x => x.s.st === 'QUIT' && x.s.quit && x.s.quit.slice(0, 7) === curM).length, up = L.filter(x => x.i.t === 'unpaid' || x.i.t === 'part').length;
-    const note = [L.filter(x => x.s.st === 'NEW').length + ' new', L.filter(x => x.s.st === 'OLD').length + ' old', up + ' unpaid'].concat(jn ? [jn + ' joined'] : [], qt ? [qt + ' quit'] : []).join(', ');
-    return `<tr><td><b>${esc(n || 'No teacher')}</b><small>${note}</small></td><td>${L.length}</td><td>${money(sm(all, x => x.i.paid))}<small>of ${money(sm(all, x => x.i.due))}</small></td><td>${money(sal)}</td></tr>`;
+    const note = [all.filter(x => x.i.leave).length + ' on leave', up + ' unpaid'].concat(jn ? [jn + ' joined'] : [], qt ? [qt + ' quit'] : []).join(', ');
+    const edit = k < 0 ? '' : `<small>${sal.entered ? `${sal.att} days, ${sal.lv} leave` : '<span class="no">Attendance not entered</span>'}</small><button class="x" onclick="openTch(${k})">Edit salary</button>`;
+    return `<tr><td><b>${esc(n || 'No teacher')}</b><small>${note}</small>${edit}</td><td>${L.length}</td><td>${money(sm(all, x => x.i.paid))}<small>of ${money(sm(all, x => x.i.due))}</small></td><td>${money(sal.total)}</td></tr>`;
   }).join('');
   const O = A.filter(x => x.o > 0).sort((a, b) => (a.s.tch || '').localeCompare(b.s.tch || '') || a.s.name.localeCompare(b.s.name));
   return `<div class="big-num">${money(sm(A, x => x.i.paid))}</div><div>collected of ${money(sm(A, x => x.i.due))} due in ${mlong(curM)}</div>
   <p><b class="no">${money(sm(A, x => Math.max(0, x.i.bal)))}</b> still unpaid this month.<br><b class="no">${money(sm(O, x => x.o))}</b> owed across all months.</p>
   <button class="btn" onclick="exportXlsx()">Export ${ml(curM)} to Excel</button>
-  <small style="display:block;margin-top:6px">Sheet 1 lists everyone. Each teacher then gets a sheet with an archive of earlier months.</small>
-  <h2>Teachers</h2><table class="tbl"><thead><tr><th>Teacher</th><th>Students</th><th>Collected</th><th>Salary</th></tr></thead><tbody>${T}</tbody><tfoot><tr><td colspan="3"><b>Total salaries</b></td><td><b>${money(tot)}</b></td></tr></tfoot></table>
-  <h2>Parents who owe (${O.length})</h2>${O.map(x => `<button class="row" onclick="openPay('${x.s.id}')"><span><b>${esc(x.s.name)}</b><small>${esc(x.s.tch || 'No teacher')}</small></span><b class="no">${money(x.o)}</b></button>`).join('') || '<div class="empty">Nobody owes anything.</div>'}`;
+  <small style="display:block;margin-top:6px">Sheet 1 lists everyone. Each teacher then gets a sheet with salary details and an archive of earlier months.</small>
+  <h2>Teachers</h2><table class="tbl"><thead><tr><th>Teacher</th><th>Students</th><th>Collected</th><th>Salary</th></tr></thead><tbody>${T}</tbody><tfoot><tr><td colspan="3"><b>Total salaries</b></td><td><b>${money(r2(tot))}</b></td></tr></tfoot></table>
+  <h2>Students who owe (${O.length})</h2>${O.map(x => `<button class="row" onclick="openPay('${x.s.id}')"><span><b>${esc(x.s.name)}</b><small>${sub(x.s)}</small></span><b class="no">${money(x.o)}</b></button>`).join('') || '<div class="empty">Nobody owes anything.</div>'}`;
+}
+
+/* ===== Teacher salary sheet ===== */
+function openTch(k) {
+  const n = C.tch[k].n, count = S.filter(s => (s.tch || '') === n && active(s, curM)).length, r = salary(n, curM, count);
+  ts = {n, m: curM, count, att: r.entered ? r.att : '', lv: r.entered ? r.lv : '', inc: r.entered ? r.inc : ''}; showTch();
+}
+const tin = (k, label) => `<label>${label}</label><input aria-label="${label}" type="number" inputmode="decimal" step="any" value="${ts[k]}" placeholder="0" oninput="ts.${k}=this.value;updTch()">`;
+function showTch() {
+  sheet(`<div class="hd"><span>${esc(ts.n)}</span><button class="x" onclick="closeSh()">Close</button></div>
+  <small>Salary for ${mlong(ts.m)}. This month has ${monSat(ts.m)} days from Monday to Saturday (holidays not removed).</small>
+  <div class="g2"><div>${tin('att', 'Days attended')}</div><div>${tin('lv', 'Leave days')}</div></div>
+  ${tin('inc', 'Incentive')}
+  <div id="t_calc"></div>
+  <div class="act"><button class="big" onclick="tchSave()">Save salary</button></div>`);
+  updTch();
+}
+function updTch() {
+  const t = C.tch.find(x => x.n === ts.n) || {}, b = +t.b || 0, p = +t.p || 0, dr = +t.dr || 0, att = +ts.att || 0, inc = +ts.inc || 0;
+  const line = (l, v) => `<div class="hr"><span>${l}</span><span>${money(r2(v))}</span></div>`;
+  $('#t_calc').innerHTML = line('Base salary', b) + line(`Per student (${money(p)} x ${ts.count})`, p * ts.count) + line(`Daily (${money(dr)} x ${att} days)`, dr * att) + line('Incentive', inc) +
+    `<div class="tot"><span>Total salary</span><span>${money(r2(b + p * ts.count + dr * att + inc))}</span></div>`;
+}
+function tchSave() {
+  const att = +ts.att || 0, lv = +ts.lv || 0, inc = +ts.inc || 0, max = monSat(ts.m);
+  if (att < 0 || lv < 0) { toast('Days cannot be negative'); return }
+  if (att + lv > max) { toast(`Days attended + leave is more than ${max}`); return }
+  const before = C.pr;
+  C.pr = {...before, [ts.m]: {...(before || {})[ts.m], [ts.n]: {att, lv, inc}}};
+  saveC().then(ok => { if (ok) { closeSh(); toast('Saved: ' + ts.n) } else { C.pr = before; render() } });
 }
 
 /* ===== Students tab ===== */
 function vStu() {
   const L = S.filter(s => s.name.toLowerCase().includes(qv()) && (flt === 'all' || s.st !== 'QUIT')).sort((a, b) => a.name.localeCompare(b.name));
-  const cls = {NEW: 'pa', OLD: 'na', QUIT: 'no'};
+  const cls = {ACTIVE: 'ok', LEAVE: 'pa', QUIT: 'no'};
   return `<p><button class="btn primary" onclick="openStu()">+ Add student</button></p>` +
-    (L.map(s => `<button class="row" onclick="openStu('${s.id}')"><span><b>${esc(s.name)}</b><small>${esc(s.tch || 'No teacher')}${s.par ? ' - ' + esc(s.par) : ''}</small></span><b class="${cls[s.st]}">${s.st}</b></button>`).join('') || (S.length ? '<div class="empty">No students found</div>' : emptyMsg)) +
-    `<details><summary>Fees, teachers and salary</summary>
-  <div class="g2"><div><label>NEW fee / month</label><input id="c_nf" type="number" inputmode="decimal" value="${C.nf}"></div><div><label>OLD fee / month</label><input id="c_of" type="number" inputmode="decimal" value="${C.of}"></div>
+    (L.map(s => { const st = stat(s, thisM); return `<button class="row" onclick="openStu('${s.id}')"><span><b>${esc(s.name)}</b><small>${sub(s)}</small></span><b class="${cls[st]}">${STL[st]}</b></button>` }).join('') || (S.length ? '<div class="empty">No students found</div>' : emptyMsg)) +
+    `<details><summary>Fees, levels, teachers and salary</summary>
+  <div class="g2"><div><label>Fee / month</label><input id="c_fee" type="number" inputmode="decimal" value="${C.fee}"></div><div><label>Track arrears from</label><input id="c_start" type="month" value="${C.start}"></div>
   <div><label>Late fine</label><input id="c_lf" type="number" inputmode="decimal" value="${C.lf}"></div><div><label>Late after day of month</label><input id="c_ld" type="number" inputmode="numeric" value="${C.ld}"></div>
   <div><label>Discount 3 months</label><input id="c_d3" type="number" inputmode="decimal" value="${C.d3}"></div><div><label>Discount 6 months</label><input id="c_d6" type="number" inputmode="decimal" value="${C.d6}"></div>
-  <div><label>Discount 12 months</label><input id="c_d12" type="number" inputmode="decimal" value="${C.d12}"></div><div><label>Track arrears from</label><input id="c_start" type="month" value="${C.start}"></div></div>
-  <label>Teachers - one per line: name, base salary, pay per student (don't rename a teacher already in use)</label>
-  <textarea id="c_tch" rows="5">${esc(C.tch.map(t => [t.n, t.b, t.p].join(', ')).join('\n'))}</textarea>
+  <div><label>Discount 12 months</label><input id="c_d12" type="number" inputmode="decimal" value="${C.d12}"></div></div>
+  <label>Student levels - one per line, lowest first</label>
+  <textarea id="c_levels" rows="5">${esc(C.levels.join('\n'))}</textarea>
+  <label>Teachers - one per line: name, base salary, pay per student, daily salary (don't rename a teacher already in use)</label>
+  <textarea id="c_tch" rows="5">${esc(C.tch.map(t => [t.n, t.b, t.p, t.dr || 0].join(', ')).join('\n'))}</textarea>
   <p><button class="btn primary" onclick="cfgSave()">Save settings</button></p></details>`;
 }
 function cfgSave() {
   const g = i => +$('#c_' + i).value || 0;
-  C = {...C, nf: g('nf'), of: g('of'), lf: g('lf'), ld: g('ld') || 10, d3: g('d3'), d6: g('d6'), d12: g('d12'), start: $('#c_start').value || C.start,
-    tch: $('#c_tch').value.split('\n').map(l => l.split(',').map(x => x.trim())).filter(a => a[0]).map(a => ({n: a[0], b: +a[1] || 0, p: +a[2] || 0}))};
+  C = {...C, fee: g('fee'), lf: g('lf'), ld: g('ld') || 10, d3: g('d3'), d6: g('d6'), d12: g('d12'), start: $('#c_start').value || C.start,
+    levels: $('#c_levels').value.split('\n').map(x => x.trim()).filter(Boolean),
+    tch: $('#c_tch').value.split('\n').map(l => l.split(',').map(x => x.trim())).filter(a => a[0]).map(a => ({n: a[0], b: +a[1] || 0, p: +a[2] || 0, dr: +a[3] || 0}))};
   saveC(); toast('Settings saved');
 }
+// The leave that is running now (or planned for later), if any
+const curLeave = s => (s.leaves || []).find(l => !l.to || mi(l.to) >= mi(thisM));
 function openStu(id) {
-  es = id ? clean(S.find(x => x.id === id)) : {id: uid(), name: '', par: '', tch: (C.tch[0] || {}).n || '', st: 'NEW', join: today, quit: '', pays: [], nw: 1}; showStu();
+  es = id ? clean(S.find(x => x.id === id)) : {id: uid(), name: '', tch: (C.tch[0] || {}).n || '', level: C.levels[0] || '', st: 'ACTIVE', join: today, quit: '', leaves: [], pays: [], nw: 1};
+  const c = curLeave(es);
+  es.st = es.st === 'QUIT' ? 'QUIT' : c ? 'LEAVE' : 'ACTIVE';
+  es.lfrom = c ? c.from : thisM; es.lto = c ? c.to : '';
+  showStu();
 }
 function showStu() {
+  const levels = [''].concat(C.levels); if (es.level && !levels.includes(es.level)) levels.push(es.level);
+  const past = (es.leaves || []).map((l, k) => ({l, k})).filter(x => x.l.to && mi(x.l.to) < mi(thisM));
+  const untilOpts = es.lto ? monOpts(es.lto) : monOpts(es.lfrom).replace(' selected', '');
   sheet(`<div class="hd"><span>${es.nw ? 'Add student' : 'Update student'}</span><button class="x" onclick="closeSh()">Close</button></div>
   <label>Student name</label><input value="${esc(es.name)}" oninput="es.name=this.value" autocomplete="off">
-  <label>Parent / contact</label><input value="${esc(es.par)}" oninput="es.par=this.value">
+  <label>Level</label><select onchange="es.level=this.value">${levels.map(n => `<option value="${esc(n)}"${n === (es.level || '') ? ' selected' : ''}>${esc(n || '- none -')}</option>`).join('')}</select>
   <label>Teacher</label><select onchange="es.tch=this.value">${[''].concat(C.tch.map(t => t.n)).map(n => `<option value="${esc(n)}"${n === es.tch ? ' selected' : ''}>${esc(n || '- none -')}</option>`).join('')}</select>
-  <label>Status</label><div class="seg">${['NEW', 'OLD', 'QUIT'].map(x => `<button class="${es.st === x ? 'on' : ''}" onclick="stSet('${x}')">${x}</button>`).join('')}</div>
+  <label>Status</label><div class="seg">${['ACTIVE', 'LEAVE', 'QUIT'].map(x => `<button class="${es.st === x ? 'on' : ''}" onclick="stSet('${x}')">${STL[x]}</button>`).join('')}</div>
+  ${es.st === 'LEAVE' ? `<div class="g2"><div><label>Leave from</label><select onchange="es.lfrom=this.value">${monOpts(es.lfrom)}</select></div>
+  <div><label>Last month of leave</label><select onchange="es.lto=this.value"><option value=""${es.lto ? '' : ' selected'}>Not known yet</option>${untilOpts}</select></div></div>
+  <small>No fee is charged and the teacher gets no per-student pay for these months.</small>` : ''}
   <div class="g2"><div><label>Join date</label><input type="date" value="${es.join || ''}" onchange="es.join=this.value"></div>
   ${es.st === 'QUIT' ? `<div><label>Quit date</label><input type="date" value="${es.quit || ''}" onchange="es.quit=this.value"></div>` : ''}</div>
+  ${past.length ? `<h4>Earlier leave</h4>${past.map(x => `<div class="hr"><span>${ml(x.l.from)}${x.l.to !== x.l.from ? ' to ' + ml(x.l.to) : ''}</span><button class="x" onclick="leaveDel(${x.k})">Remove</button></div>`).join('')}` : ''}
   <div class="act"><button class="big" onclick="stuSave()">Save</button></div>
   ${es.nw ? '' : `<button class="lnk no" onclick="arm('del',stuDel)">Delete student and payments</button>`}`);
 }
 function stSet(x) { es.st = x; if (x === 'QUIT' && !es.quit) es.quit = today; showStu() }
+function leaveDel(k) { es.leaves.splice(k, 1); showStu() } // kept only if Save is pressed
 function stuSave() {
   if (!es.name.trim()) { toast('Enter a name'); return }
-  es.name = es.name.trim(); const was = es.nw; delete es.nw; save(es).then(ok => { if (ok) { closeSh(); toast('Saved') } else if (was) es.nw = 1 });
+  if (es.st === 'LEAVE' && es.lto && mi(es.lto) < mi(es.lfrom)) { toast('Last month of leave is before the first'); return }
+  const {nw, lfrom, lto, ...s} = es; s.name = s.name.trim();
+  const c = curLeave(s), past = (s.leaves || []).filter(l => l.to && mi(l.to) < mi(thisM));
+  if (s.st === 'LEAVE') s.leaves = past.concat({from: lfrom, to: lto});
+  // Back to active: the leave ends last month (or is dropped if it had not started before this month)
+  else if (s.st === 'ACTIVE') s.leaves = c && mi(c.from) < mi(thisM) ? past.concat({from: c.from, to: fm(mi(thisM) - 1)}) : past;
+  save(s).then(ok => { if (ok) { closeSh(); toast('Saved') } });
 }
 function stuDel() { rm(es); closeSh(); toast('Deleted') }
 
 /* ===== Excel export ===== */
 const XH = {font: {bold: true, color: {rgb: 'FFFFFF'}, name: 'Arial', sz: 10}, fill: {fgColor: {rgb: '1F3864'}}, alignment: {horizontal: 'center', vertical: 'center', wrapText: true}};
-const XF = {paid: 'C6EFCE', part: 'FFEB9C', unpaid: 'FFC7CE'}, XL = {paid: 'PAID', part: 'PARTIAL', unpaid: 'UNPAID', na: ''};
+const XF = {paid: 'C6EFCE', part: 'FFEB9C', unpaid: 'FFC7CE', leave: 'D9D9D9'}, XL = {paid: 'PAID', part: 'PARTIAL', unpaid: 'UNPAID', leave: 'ON LEAVE', na: ''};
 const xb = {font: {bold: true, name: 'Arial', sz: 10}}, xt = {font: {bold: true, sz: 13, name: 'Arial', color: {rgb: '1F3864'}}};
 const xc = (v, o, z) => ({v: v, t: typeof v === 'number' ? 'n' : 's', s: Object.assign({font: {name: 'Arial', sz: 10}}, o || {}), z: z || (typeof v === 'number' ? '#,##0.00' : undefined)});
 function buildWb() {
   const M = curM, sk = (a, b) => (a.s.tch || '').localeCompare(b.s.tch || '') || a.s.name.localeCompare(b.s.name);
-  const A = S.map(s => ({s, i: mInfo(s, M), o: owed(s, M)})).filter(x => x.i.act || x.i.cov || x.o > 0).sort(sk);
+  const A = S.map(s => ({s, i: mInfo(s, M), o: owed(s, M)})).filter(x => x.i.act || x.i.cov || x.i.leave || x.o > 0).sort(sk);
   const lab = x => x.i.t === 'paid' && x.i.lump ? 'PAID (lump)' : XL[x.i.t];
   const fill = t => ({alignment: {horizontal: 'center'}, fill: XF[t] ? {fgColor: {rgb: XF[t]}} : undefined});
-  const H = a => a.map(t => xc(t, XH)), HD = ['Teacher', 'Student', 'Parent / contact', 'Status', 'Fee due', 'Paid', 'Balance', 'Payment', 'Total owed to date'];
-  const body = (L, wt) => L.map(x => [...(wt ? [xc(x.s.tch || '(none)')] : []), xc(x.s.name), xc(x.s.par || ''), xc(x.s.st), xc(r2(x.i.due)), xc(r2(x.i.paid)), xc(r2(x.i.bal)), xc(lab(x), fill(x.i.t)), xc(x.o, x.o > 0 ? {fill: {fgColor: {rgb: XF.unpaid}}} : {})]);
+  const H = a => a.map(t => xc(t, XH)), HD = ['Teacher', 'Student', 'Level', 'Status', 'Fee due', 'Paid', 'Balance', 'Payment', 'Total owed to date'];
+  const body = (L, wt) => L.map(x => [...(wt ? [xc(x.s.tch || '(none)')] : []), xc(x.s.name), xc(x.s.level || ''), xc(STL[stat(x.s, M)]), xc(r2(x.i.due)), xc(r2(x.i.paid)), xc(r2(x.i.bal)), xc(lab(x), fill(x.i.t)), xc(x.o, x.o > 0 ? {fill: {fgColor: {rgb: XF.unpaid}}} : {})]);
   const tot = (L, k) => { const sm = f => xc(r2(L.reduce((a, x) => a + f(x), 0)), xb); return [...Array(k).keys()].map(j => xc(j === k - 1 ? 'TOTAL' : '', xb)).concat([sm(x => x.i.due), sm(x => x.i.paid), sm(x => x.i.bal), xc('', xb), sm(x => x.o)]) };
   const mk = (rows, w) => { const ws = XLSX.utils.aoa_to_sheet(rows); ws['!cols'] = w.map(n => ({wch: n})); return ws };
   const used = {}, nm = n => { const b = (n || 'No teacher').replace(/[\\\/?*\[\]:]/g, '').slice(0, 28) || 'Sheet'; let r = b, k = 2; while (used[r.toLowerCase()]) r = b + ' ' + k++; used[r.toLowerCase()] = 1; return r };
   const wbk = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wbk, mk([[xc('Tuition summary - ' + ml(M), xt)], [], H(HD), ...body(A, 1), tot(A, 4)], [16, 24, 20, 9, 12, 12, 12, 14, 16]), nm('All students'));
-  const names = C.tch.map(t => t.n); if (A.some(x => !names.includes(x.s.tch || ''))) names.push('');
+  XLSX.utils.book_append_sheet(wbk, mk([[xc('Tuition summary - ' + ml(M), xt)], [], H(HD), ...body(A, 1), tot(A, 4)], [16, 24, 14, 10, 12, 12, 12, 14, 16]), nm('All students'));
   const months = []; for (let i = mi(C.start); i < mi(M); i++) months.push(fm(i));
-  names.forEach(n => {
-    const L = A.filter(x => (x.s.tch || '') === n), tc = C.tch.find(t => t.n === n) || {b: 0, p: 0}, act = L.filter(x => x.i.act).length, sal = (+tc.b || 0) + (+tc.p || 0) * act;
+  teacherNames(A).forEach(n => {
+    const L = A.filter(x => (x.s.tch || '') === n), y = salary(n, M, L.filter(x => x.i.act).length);
+    const days = v => y.entered ? xc(v, null, 'General') : xc('not entered');
     const rows = [[xc((n || 'No teacher') + ' - ' + ml(M), xt)], [], H(HD.slice(1)), ...body(L, 0), tot(L, 3), [],
-      [xc('Active students', xb), xc(act, null, '0')], [xc('Base salary', xb), xc(+tc.b || 0)], [xc('Pay per student', xb), xc(+tc.p || 0)], [xc('SALARY', xb), xc(sal, xb)], [],
+      [xc('SALARY DETAILS', xt)],
+      [xc('Base salary', xb), xc(y.b)],
+      [xc('Active students', xb), xc(y.count, null, '0')], [xc('Students on leave (not paid)', xb), xc(L.filter(x => x.i.leave).length, null, '0')], [xc('Pay per student', xb), xc(y.p)], [xc('Student pay', xb), xc(y.stu)],
+      [xc('Days attended', xb), days(y.att)], [xc('Daily salary', xb), xc(y.dr)], [xc('Attendance pay', xb), xc(y.day)],
+      [xc('Incentive', xb), xc(y.inc)], [xc('Leave days', xb), days(y.lv)],
+      [xc('TOTAL SALARY', xb), xc(y.total, xb)], [],
       [xc('ARCHIVE - earlier months (paid / due)', xt)]];
     if (!months.length) rows.push([xc('No earlier months yet (tracking starts ' + ml(C.start) + ')')]);
     else {
       rows.push(H(['Student', ...months.map(ml), 'Owed to date']));
       S.filter(s => (s.tch || '') === n).map(s => ({s, m: months.map(k => mInfo(s, k))})).filter(r => r.m.some(i => i.t !== 'na')).sort((a, b) => a.s.name.localeCompare(b.s.name))
-        .forEach(r => { const o = owed(r.s, M); rows.push([xc(r.s.name), ...r.m.map(i => i.t === 'na' ? xc('') : xc(money(i.paid) + ' / ' + money(i.due), fill(i.t))), xc(o, o > 0 ? {fill: {fgColor: {rgb: XF.unpaid}}} : {})]) });
+        .forEach(r => { const o = owed(r.s, M); rows.push([xc(r.s.name), ...r.m.map(i => i.t === 'na' ? xc('') : xc(i.t === 'leave' ? 'ON LEAVE' : money(i.paid) + ' / ' + money(i.due), fill(i.t))), xc(o, o > 0 ? {fill: {fgColor: {rgb: XF.unpaid}}} : {})]) });
     }
-    XLSX.utils.book_append_sheet(wbk, mk(rows, [24, 18, 12, 12, 12, 12, 14, 16].concat(months.map(() => 14))), nm(n));
+    XLSX.utils.book_append_sheet(wbk, mk(rows, [28, 18, 12, 12, 12, 12, 14, 16].concat(months.map(() => 14))), nm(n));
   });
   return wbk;
 }
